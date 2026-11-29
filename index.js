@@ -56,9 +56,21 @@ async function promptWalletsIfEmpty() {
 
 let masterRefCode = '';
 
-async function processAccountEndToEnd(acc, index, total) {
+function getNumericArg(prefix, fallback) {
+  const found = process.argv.find((a) => a.startsWith(prefix));
+  if (!found) return fallback;
+  const val = Number(found.slice(prefix.length));
+  return Number.isFinite(val) && val > 0 ? val : fallback;
+}
+
+const CONCURRENCY = Math.min(getNumericArg('--concurrency=', 4), 6);
+const TARGET_SCORE = getNumericArg('--target=', 18000);
+
+async function processAccountEndToEnd(acc, index, total, parallelMode = false) {
   const shortAddr = `${acc.wallet.slice(0, 4)}...${acc.wallet.slice(-4)}`;
-  log.step(index, total, `Akun: ${colors.brightCyan}${shortAddr}${colors.reset} (${colors.bold}${acc.nickname || 'Runner'}${colors.reset})`);
+  if (!parallelMode) {
+    log.step(index, total, `Akun: ${colors.brightCyan}${shortAddr}${colors.reset} (${colors.bold}${acc.nickname || 'Runner'}${colors.reset})`);
+  }
 
   // Hubungkan ke Master Referral (Wallet #1) jika belum
   if (!acc.ref && masterRefCode && index > 1) {
@@ -68,7 +80,7 @@ async function processAccountEndToEnd(acc, index, total) {
   // 1. Inisialisasi Akun & Sesi Token
   const activeAcc = await initAccount(acc);
   if (!activeAcc) {
-    log.error(`Gagal menginisialisasi wallet ${shortAddr}.`);
+    log.error(`[${index}/${total}] Gagal menginisialisasi wallet ${shortAddr}.`);
     return null;
   }
 
@@ -77,73 +89,85 @@ async function processAccountEndToEnd(acc, index, total) {
   try {
     tasks = await api.tasks(activeAcc.token);
   } catch (e) {
-    log.error(`Gagal membaca data tugas untuk ${shortAddr}: ${e.message}`);
+    log.error(`[${index}/${total}] Gagal membaca data tugas untuk ${shortAddr}: ${e.message}`);
     return null;
   }
 
   if (!masterRefCode && tasks.refCode) {
     masterRefCode = tasks.refCode;
-    log.info(`Master Referral Code terdeteksi: ${colors.brightYellow}${masterRefCode}${colors.reset}`);
+    if (!parallelMode) {
+      log.info(`Master Referral Code terdeteksi: ${colors.brightYellow}${masterRefCode}${colors.reset}`);
+    }
   }
 
-  log.info(`Poin Misi Saat Ini : ${colors.bold}${tasks.total.toLocaleString()}${colors.reset} Poin`);
-  log.info(`Kode Referral Akun : ${colors.yellow}${tasks.refCode}${colors.reset}`);
+  if (!parallelMode) {
+    log.info(`Poin Misi Saat Ini : ${colors.bold}${tasks.total.toLocaleString()}${colors.reset} Poin`);
+    log.info(`Kode Referral Akun : ${colors.yellow}${tasks.refCode}${colors.reset}`);
+  }
 
   // 3. Klaim Tugas Follow X / Twitter (+2.000 Poin)
   if (!tasks.follow?.done) {
-    log.info(`Mengklaim tugas ${colors.bold}Follow X/Twitter${colors.reset} (+2.000 poin)...`);
+    if (!parallelMode) log.info(`Mengklaim tugas ${colors.bold}Follow X/Twitter${colors.reset} (+2.000 poin)...`);
     try {
       tasks = await api.claimTask(activeAcc.token, 'follow');
-      log.success(`Tugas Follow X selesai! Total poin misi: ${colors.bold}${tasks.total.toLocaleString()}${colors.reset}`);
+      if (!parallelMode) log.success(`Tugas Follow X selesai! Total poin misi: ${colors.bold}${tasks.total.toLocaleString()}${colors.reset}`);
     } catch (e) {
-      log.warn(`Gagal klaim follow: ${e.message}`);
+      log.warn(`[${index}/${total}] Gagal klaim follow (${shortAddr}): ${e.message}`);
     }
-  } else {
+  } else if (!parallelMode) {
     log.info(`Tugas Follow X     : ${colors.green}✔ SUDAH SELESAI (+2.000 pts)${colors.reset}`);
   }
 
   // 4. Daily Check-in (+500 Poin)
   if (tasks.checkin?.done) {
-    log.info(`Daily Check-in     : ${colors.green}✔ SUDAH CHECK-IN HARI INI (+500 pts)${colors.reset}`);
+    if (!parallelMode) log.info(`Daily Check-in     : ${colors.green}✔ SUDAH CHECK-IN HARI INI (+500 pts)${colors.reset}`);
   } else {
-    log.info(`Daily Check-in     : ${colors.yellow}BELUM KLAIM${colors.reset} - Membuka kunci check-in...`);
+    if (!parallelMode) log.info(`Daily Check-in     : ${colors.yellow}BELUM KLAIM${colors.reset} - Membuka kunci check-in...`);
     if (!tasks.checkin?.ready) {
-      // Jalankan run cepat ~14 detik untuk membuka checkin
-      await executeQuickRun(activeAcc, (p) => {
+      if (parallelMode) {
+        log.info(`[${index}/${total}] ${shortAddr} (${activeAcc.nickname}) → Membuka check-in (~15s)...`);
+      }
+      // Jalankan run cepat ~15 detik untuk membuka checkin
+      await executeQuickRun(activeAcc, parallelMode ? null : (p) => {
         process.stdout.write(`\r${colors.cyan}[UNLOCK]${colors.reset} Membuka kunci check-in... ${p.percent}% `);
       });
-      console.log('');
+      if (!parallelMode) console.log('');
     }
 
     try {
       tasks = await api.claimTask(activeAcc.token, 'checkin');
-      log.success(`Daily Check-in ${colors.bold}BERHASIL DIKLAIM${colors.reset}! (+500 pts)`);
+      if (!parallelMode) log.success(`Daily Check-in ${colors.bold}BERHASIL DIKLAIM${colors.reset}! (+500 pts)`);
     } catch (e) {
-      log.warn(`Gagal klaim checkin: ${e.message}`);
+      log.warn(`[${index}/${total}] Gagal klaim checkin (${shortAddr}): ${e.message}`);
     }
   }
 
   // 5. Cek & Auto Boosting Skor Game ke ~24.000+ Poin (Humanized Level 1 Full Clear)
-  let me = await api.me(activeAcc.token);
-  const currentBest = me.best || 0;
+  let currentBest = activeAcc.best || 0;
+  let me = null;
+  if (currentBest < TARGET_SCORE) {
+    me = await api.me(activeAcc.token);
+    currentBest = me.best || 0;
+    activeAcc.best = currentBest;
+  }
 
-  if (currentBest < 20000) {
-    log.info(`Skor game saat ini (${currentBest.toLocaleString()}) < 20.000. ${colors.brightYellow}Memulai Humanized Booster Level 1 Full Clear (~1.5 menit)...${colors.reset}`);
-    const boostRes = await executeBoostRun(activeAcc, (p) => {
+  if (currentBest < TARGET_SCORE) {
+    log.info(`[${index}/${total}] ${shortAddr} skor (${currentBest.toLocaleString()}) < ${TARGET_SCORE.toLocaleString()}. ${colors.brightYellow}Memulai Booster Level 1 (~1.5 menit)...${colors.reset}`);
+    const boostRes = await executeBoostRun(activeAcc, parallelMode ? null : (p) => {
       process.stdout.write(
         `\r${colors.cyan}[BOOST]${colors.reset} Tick: ${p.tick} | Skor: ${colors.bold}${colors.brightGreen}${p.score.toLocaleString()}${colors.reset} | Seg: ${p.seg} | Nyawa: ${p.lives} `
       );
     });
-    console.log('');
+    if (!parallelMode) console.log('');
 
     if (boostRes.accepted) {
-      log.success(`Skor game berhasil ditingkatkan ke: ${colors.bold}${colors.brightGreen}${boostRes.best.toLocaleString()} Poin${colors.reset}!`);
+      if (!parallelMode) log.success(`Skor game berhasil ditingkatkan ke: ${colors.bold}${colors.brightGreen}${boostRes.best.toLocaleString()} Poin${colors.reset}!`);
       activeAcc.best = boostRes.best;
     } else {
-      log.warn(`Hasil boost server: ${boostRes.status} (Skor: ${boostRes.score})`);
+      log.warn(`[${index}/${total}] Hasil boost server (${shortAddr}): ${boostRes.status} (Skor: ${boostRes.score})`);
     }
     me = await api.me(activeAcc.token);
-  } else {
+  } else if (!parallelMode) {
     log.info(`Skor Game (Best Run): ${colors.brightGreen}✔ ${currentBest.toLocaleString()} Poin${colors.reset} (Sudah tinggi, lewati boost)`);
   }
 
@@ -155,11 +179,16 @@ async function processAccountEndToEnd(acc, index, total) {
     if (myRow) rank = `#${myRow.rank}`;
   } catch {}
 
-  const finalRun = me.best || 0;
+  const finalRun = me?.best ?? activeAcc.best ?? 0;
   const finalTasks = tasks.total || 0;
   const grandTotal = finalRun + finalTasks;
 
-  log.success(`Ringkasan Akun: Skor Game: ${finalRun.toLocaleString()} | Misi: ${finalTasks.toLocaleString()} | ${colors.bold}Total: ${grandTotal.toLocaleString()} Poin${colors.reset} | Rank: ${colors.cyan}${rank}${colors.reset}`);
+  const chkLabel = tasks.checkin?.done ? `${colors.green}DONE${colors.reset}` : `${colors.yellow}PENDING${colors.reset}`;
+  if (parallelMode) {
+    log.success(`[${index}/${total}] ${colors.brightCyan}${shortAddr}${colors.reset} (${activeAcc.nickname}) | Check-in: ${chkLabel} | Skor: ${finalRun.toLocaleString()} | Misi: ${finalTasks.toLocaleString()} | Rank: ${colors.cyan}${rank}${colors.reset}`);
+  } else {
+    log.success(`Ringkasan Akun: Skor Game: ${finalRun.toLocaleString()} | Misi: ${finalTasks.toLocaleString()} | ${colors.bold}Total: ${grandTotal.toLocaleString()} Poin${colors.reset} | Rank: ${colors.cyan}${rank}${colors.reset}`);
+  }
 
   return {
     wallet: shortAddr,
@@ -235,22 +264,35 @@ async function main() {
 
   do {
     accounts = loadAccounts();
-    const results = [];
+    const results = new Array(accounts.length).fill(null);
+    const parallelMode = CONCURRENCY > 1;
 
-    log.banner(`Mulai memproses ${accounts.length} akun secara berurutan...`);
+    log.banner(`Memproses ${accounts.length} akun (Concurrency: ${CONCURRENCY}x | Target Skor: ${TARGET_SCORE.toLocaleString()})...`);
 
-    for (let i = 0; i < accounts.length; i++) {
+    const runOne = async (i) => {
       try {
-        const res = await processAccountEndToEnd(accounts[i], i + 1, accounts.length);
-        if (res) results.push(res);
+        results[i] = await processAccountEndToEnd(accounts[i], i + 1, accounts.length, parallelMode);
       } catch (e) {
-        log.error(`Terjadi kendala pada akun ${accounts[i].wallet}: ${e.message}`);
+        log.error(`[${i + 1}/${accounts.length}] Kendala pada akun ${accounts[i].wallet}: ${e.message}`);
       }
       saveAccounts(accounts);
+    };
 
-      if (i < accounts.length - 1) {
-        await sleep(1000); // Jeda sopan antar akun
-      }
+    if (accounts.length > 0) {
+      // Jalankan Akun #1 terlebih dahulu agar masterRefCode terdeteksi untuk akun lainnya
+      await runOne(0);
+    }
+
+    if (accounts.length > 1) {
+      let cursor = 1;
+      const workerCount = Math.min(CONCURRENCY, accounts.length - 1);
+      const workers = Array.from({ length: workerCount }, async () => {
+        while (cursor < accounts.length) {
+          const idx = cursor++;
+          await runOne(idx);
+        }
+      });
+      await Promise.all(workers);
     }
 
     // Ambil info master referral

@@ -119,6 +119,7 @@ export async function executeQuickRun(account, onProgress) {
   const totalTicks = expectedSim.ticks;
   const startTime = Date.now();
   let beatSent = 0;
+  let lastBeatTick = 0;
 
   while (camp.alive) {
     for (let t = 0; t < 60; t++) {
@@ -131,16 +132,20 @@ export async function executeQuickRun(account, onProgress) {
     const wait = expectedElapsed - elapsed;
     if (wait > 0) await sleep(wait);
 
-    try {
-      await api.beat({
-        token: account.token,
-        runId: start.runId,
-        tick: camp.tick,
-        inputs: [],
-        mark: null,
-        from: beatSent,
-      });
-    } catch {}
+    // Send heartbeat every 5 seconds (300 ticks) or at run end to minimize API load
+    if (camp.tick - lastBeatTick >= 300 || !camp.alive) {
+      lastBeatTick = camp.tick;
+      try {
+        await api.beat({
+          token: account.token,
+          runId: start.runId,
+          tick: camp.tick,
+          inputs: [],
+          mark: null,
+          from: beatSent,
+        });
+      } catch {}
+    }
 
     if (onProgress) {
       const pct = Math.min(100, Math.round((camp.tick / totalTicks) * 100));

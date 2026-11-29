@@ -1,5 +1,17 @@
 const SERVER = 'https://play.grandtheftcrew.com/vice-api';
 
+// Global pacer to space out outgoing requests across parallel workers without bursts
+let nextAllowedTime = 0;
+async function paceRequest(minGapMs = 250) {
+  const now = Date.now();
+  const scheduled = Math.max(now, nextAllowedTime);
+  nextAllowedTime = scheduled + minGapMs;
+  const wait = scheduled - now;
+  if (wait > 0) {
+    await new Promise((r) => setTimeout(r, wait));
+  }
+}
+
 export function generateDeviceId() {
   return Math.random().toString(36).slice(2) + Date.now().toString(36);
 }
@@ -7,8 +19,9 @@ export function generateDeviceId() {
 async function call(path, body = null) {
   const url = SERVER + path;
   let lastErr;
-  for (let attempt = 1; attempt <= 3; attempt++) {
+  for (let attempt = 1; attempt <= 4; attempt++) {
     try {
+      await paceRequest();
       const res = await fetch(url, {
         method: body ? 'POST' : 'GET',
         headers: body ? { 'Content-Type': 'application/json' } : {},
@@ -28,8 +41,9 @@ async function call(path, body = null) {
       if (e.status && e.status < 500 && e.status !== 429) {
         throw e; // Don't retry client errors (400, 401, 409, etc.)
       }
-      if (attempt < 3) {
-        await new Promise((r) => setTimeout(r, attempt * 1500));
+      if (attempt < 4) {
+        const backoff = e.status === 429 ? attempt * 3000 : attempt * 1500;
+        await new Promise((r) => setTimeout(r, backoff));
       }
     }
   }
