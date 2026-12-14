@@ -31,25 +31,14 @@ function wouldHitCiv(s, x, y) {
   return false;
 }
 
-// Humanizer Action Generators: Simulates realistic human aim, latency, and tactical choices
-function humanShootAction(s) {
+// Humanizer Action Generators: Simulates realistic human aim, latency, cooldown, and tactical choices
+function humanShootAction(s, state) {
   if (s.phase !== 'fight') return null;
   if (s.ammo === 0 && s.tick >= s.reloadUntil) return { type: 2, x: 0, y: 0 };
   if (s.tick < s.reloadUntil) return null;
 
-  // Intercept incoming bottle/projectile if safe
-  for (const p of s.projectiles) {
-    if (p.t > 18) {
-      const q = Shoot.projPos(p);
-      const jx = Math.floor((Math.random() - 0.5) * 4);
-      const jy = Math.floor((Math.random() - 0.5) * 4);
-      const candX = Math.round(q.x + jx);
-      const candY = Math.round(q.y + jy);
-      if (!wouldHitGhost(s, candX, candY) && !wouldHitCiv(s, candX, candY)) {
-        return { type: 1, x: candX, y: candY };
-      }
-    }
-  }
+  // Enforce human minimum inter-shot cooldown (~230ms - 400ms)
+  if (s.tick - state.lastShotTick < state.nextShotGap) return null;
 
   // Preemptive reload when safe and ammo is low
   const activeAimers = s.enemies.filter((e) => !e.ghost && e.kind !== 'civ' && e.state === 'aim');
@@ -57,51 +46,66 @@ function humanShootAction(s) {
     return { type: 2, x: 0, y: 0 };
   }
 
-  // Natural human imperfection: ~2-3 stray shots per game to break 100% accuracy bot signature
-  if (s.ammo > 3 && Math.random() < 0.035) {
-    const missX = 480 + Math.floor((Math.random() - 0.5) * 300);
-    const missY = 40 + Math.floor(Math.random() * 40); // Top wall/sky
-    if (!wouldHitGhost(s, missX, missY) && !wouldHitCiv(s, missX, missY)) {
-      return { type: 1, x: missX, y: missY };
-    }
-  }
+  let act = null;
 
-  // Realistic human reaction time: between 18 and 26 ticks (300ms - 430ms)
-  const humanDelay = 18 + Math.floor(Math.random() * 8);
-  const targets = s.enemies.filter(
-    (e) => !e.ghost && e.kind !== 'civ' && e.state === 'aim' && e.t >= Math.min(humanDelay, e.aim - 5)
-  );
-
-  if (targets.length) {
-    const e = targets.sort((a, b) => b.t / b.aim - a.t / a.aim)[0];
-    const bx = Shoot.enemyBox(e);
-    const isHeadshot = Math.random() < 0.80;
-    const targetY = isHeadshot ? bx.y0 + (bx.headY - bx.y0) / 2 : bx.headY + 18;
-    const targetX = (bx.x0 + bx.x1) / 2;
-
-    for (let attempt = 0; attempt < 5; attempt++) {
-      const jx = Math.floor((Math.random() - 0.5) * 6);
-      const jy = Math.floor((Math.random() - 0.5) * 4);
-      const candX = Math.round(targetX + jx);
-      const candY = Math.round(targetY + jy);
+  // Intercept incoming bottle/projectile naturally (70% chance, realistic spread)
+  for (const p of s.projectiles) {
+    if (p.t > 22 && Math.random() < 0.7) {
+      const q = Shoot.projPos(p);
+      const candX = Math.round(q.x + (Math.random() - 0.5) * 14);
+      const candY = Math.round(q.y + (Math.random() - 0.5) * 14);
       if (!wouldHitGhost(s, candX, candY) && !wouldHitCiv(s, candX, candY)) {
-        return { type: 1, x: candX, y: candY };
+        act = { type: 1, x: candX, y: candY };
+        break;
       }
     }
   }
 
-  // Boss targeting (El Chulo, etc.)
-  const bb = s.bosses.find((b) => b.state === 'fight' && !(b.kind === 'trump' && b.phase !== 'shout'));
-  if (bb && s.tick % 15 === 0) {
-    const bx = Shoot.bossBox(bb);
-    const candX = Math.round((bx.x0 + bx.x1) / 2);
-    const candY = Math.round(bx.y0 + 40);
-    if (!wouldHitGhost(s, candX, candY)) {
-      return { type: 1, x: candX, y: candY };
+  // Realistic human reaction time (22-45 ticks = ~366ms-750ms) and natural headshot/miss spread
+  if (!act) {
+    const humanDelay = 22 + Math.floor(Math.random() * 24);
+    const targets = s.enemies.filter(
+      (e) => !e.ghost && e.kind !== 'civ' && e.state === 'aim' && e.t >= Math.min(humanDelay, e.aim - 6)
+    );
+
+    if (targets.length) {
+      const e = targets.sort((a, b) => b.t / b.aim - a.t / a.aim)[0];
+      const bx = Shoot.enemyBox(e);
+      const w = bx.x1 - bx.x0;
+
+      for (let attempt = 0; attempt < 5; attempt++) {
+        const isMiss = Math.random() < 0.14;
+        const isHeadshot = !isMiss && Math.random() < 0.35;
+        const tx = (bx.x0 + bx.x1) / 2 + (isMiss ? (Math.random() < 0.5 ? -w : w) : (Math.random() - 0.5) * (w * 0.55));
+        const ty = isHeadshot ? bx.y0 + (bx.headY - bx.y0) * (0.3 + Math.random() * 0.4) : bx.headY + 12 + Math.random() * 26;
+        const candX = Math.round(tx);
+        const candY = Math.round(ty);
+        if (!wouldHitGhost(s, candX, candY) && !wouldHitCiv(s, candX, candY)) {
+          act = { type: 1, x: candX, y: candY };
+          break;
+        }
+      }
     }
   }
 
-  return null;
+  // Boss targeting (El Chulo, Trump, etc.) with organic body/head spread
+  if (!act) {
+    const bb = s.bosses.find((b) => b.state === 'fight' && !(b.kind === 'trump' && b.phase !== 'shout'));
+    if (bb) {
+      const bx = Shoot.bossBox(bb);
+      const candX = Math.round((bx.x0 + bx.x1) / 2 + (Math.random() - 0.5) * 36);
+      const candY = Math.round(bx.y0 + 30 + Math.random() * 40);
+      if (!wouldHitGhost(s, candX, candY)) {
+        act = { type: 1, x: candX, y: candY };
+      }
+    }
+  }
+
+  if (act) {
+    state.lastShotTick = s.tick;
+    state.nextShotGap = 14 + Math.floor(Math.random() * 10);
+  }
+  return act;
 }
 
 // 1. Quick run (~14s) to quickly unlock daily check-in
@@ -170,8 +174,11 @@ export async function executeQuickRun(account, onProgress) {
   };
 }
 
-// 2. Humanized Boost Run (~90-95s): Level 1 Full Clear (Runner + Assault Boss El Chulo) -> ~24.000 - 25.000+ points!
-export async function executeBoostRun(account, onProgress) {
+// 2. Humanized Boost Run:
+//    - Default (fullCampaign=false): Level 0 Full Clear (~90s) -> ~24.000+ points
+//    - Full (--full): All 5 Levels Clear (~7.3m) -> ~120.000 - 150.000+ points
+export async function executeBoostRun(account, onProgress, options = {}) {
+  const { fullCampaign = false } = options;
   const who = account.who || 'dog';
   const start = await api.startRun(account.token, who, account.device);
   if (!start.runId) {
@@ -182,18 +189,23 @@ export async function executeBoostRun(account, onProgress) {
   const camp = createCampaign(cfg);
   const startTime = Date.now();
   let beatSent = 0;
+  let shootState = { lastSim: null, lastShotTick: -100, nextShotGap: 15 };
 
-  // Complete Level 1 (Runner + Assault Boss El Chulo)
-  while (camp.alive && camp.level === 0) {
+  const shouldContinueBoost = () => (fullCampaign ? camp.alive : camp.alive && camp.level === 0);
+
+  while (shouldContinueBoost()) {
     for (let t = 0; t < 60; t++) {
-      if (!camp.alive || camp.level > 0) break;
+      if (!shouldContinueBoost()) break;
       let input = null;
 
       if (camp.seg === 'run') {
         const act = Run.botAction(camp.sim, 260 + Math.floor((Math.random() - 0.5) * 30));
         if (act) input = { k: 0, act };
       } else if (camp.seg === 'shoot') {
-        const act = humanShootAction(camp.sim);
+        if (shootState.lastSim !== camp.sim) {
+          shootState = { lastSim: camp.sim, lastShotTick: -100, nextShotGap: 15 };
+        }
+        const act = humanShootAction(camp.sim, shootState);
         if (act) input = { k: 1, ...act };
       }
 
@@ -205,6 +217,7 @@ export async function executeBoostRun(account, onProgress) {
     const wait = expectedElapsed - elapsed;
     if (wait > 0) await sleep(wait);
 
+    // Send heartbeat every 1 second (60 ticks) to match server real-time cadence
     const from = beatSent;
     const upto = camp.inputs.length;
     const chunk = camp.inputs.slice(from, upto);
@@ -223,6 +236,7 @@ export async function executeBoostRun(account, onProgress) {
     if (onProgress) {
       onProgress({
         tick: camp.tick,
+        level: camp.level,
         score: camp.score,
         seg: camp.seg,
         lives: camp.lives,
@@ -231,7 +245,7 @@ export async function executeBoostRun(account, onProgress) {
     }
   }
 
-  // Conclude session naturally after Level 1 clear
+  // Conclude session naturally after target level clear (when not fullCampaign)
   while (camp.alive) {
     for (let t = 0; t < 60; t++) {
       if (!camp.alive) break;
@@ -270,6 +284,7 @@ export async function executeBoostRun(account, onProgress) {
   return {
     accepted: finish.status === 'accepted',
     status: finish.status,
+    reason: finish.reason || finish.message || '',
     score: finish.score || result.score,
     best: finish.best || finish.score || result.score,
   };

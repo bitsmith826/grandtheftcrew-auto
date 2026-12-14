@@ -63,8 +63,18 @@ function getNumericArg(prefix, fallback) {
   return Number.isFinite(val) && val > 0 ? val : fallback;
 }
 
+const FULL_CAMPAIGN = process.argv.includes('--full');
 const CONCURRENCY = Math.min(getNumericArg('--concurrency=', 4), 6);
-const TARGET_SCORE = getNumericArg('--target=', 18000);
+const TARGET_SCORE = getNumericArg('--target=', FULL_CAMPAIGN ? 100000 : 18000);
+
+// Mutex so heavy 1-beat/sec boosts run 1-at-a-time (prevents 60 req/min IP rate limit)
+// while lightweight daily check-ins still run 4x in parallel.
+let boostLock = Promise.resolve();
+function withBoostLock(fn) {
+  const run = boostLock.then(fn, fn);
+  boostLock = run.catch(() => {});
+  return run;
+}
 
 async function processAccountEndToEnd(acc, index, total, parallelMode = false) {
   const shortAddr = `${acc.wallet.slice(0, 4)}...${acc.wallet.slice(-4)}`;
@@ -118,7 +128,47 @@ async function processAccountEndToEnd(acc, index, total, parallelMode = false) {
     log.info(`Tugas Follow X     : ${colors.green}✔ SUDAH SELESAI (+2.000 pts)${colors.reset}`);
   }
 
-  // 4. Daily Check-in (+500 Poin)
+  // 4. Cek skor asli di server (selalu sinkronkan agar tidak tertipu cache saat server reset)
+  let me = await api.me(activeAcc.token);
+  let currentBest = me.best || 0;
+  activeAcc.best = currentBest;
+  const attemptsLeft = me.attemptsLeft ?? 10;
+
+  // 5. Auto Boosting Skor Game jika skor server < TARGET_SCORE (sekaligus membuka kunci check-in)
+  if (currentBest < TARGET_SCORE) {
+    if (attemptsLeft <= 0) {
+      log.warn(`[${index}/${total}] ${shortAddr} kuota main harian habis (0/${me.attemptsMax || 10}), lewati boost.`);
+    } else {
+      const modeLabel = FULL_CAMPAIGN ? 'Full 5 Level (~7.3 menit)' : 'Level 0 (~1.5 menit)';
+      const boostRes = await withBoostLock(() => {
+        log.info(`[${index}/${total}] ${shortAddr} skor server (${currentBest.toLocaleString()}) < ${TARGET_SCORE.toLocaleString()}. ${colors.brightYellow}Memulai Booster ${modeLabel}...${colors.reset}`);
+        return executeBoostRun(
+          activeAcc,
+          parallelMode ? null : (p) => {
+            process.stdout.write(
+              `\r${colors.cyan}[BOOST]${colors.reset} Lv:${p.level + 1} | Tick: ${p.tick} | Skor: ${colors.bold}${colors.brightGreen}${p.score.toLocaleString()}${colors.reset} | Seg: ${p.seg} | Nyawa: ${p.lives} `
+            );
+          },
+          { fullCampaign: FULL_CAMPAIGN }
+        );
+      });
+      if (!parallelMode) console.log('');
+
+      if (boostRes.accepted) {
+        if (!parallelMode) log.success(`Skor game berhasil ditingkatkan ke: ${colors.bold}${colors.brightGreen}${boostRes.best.toLocaleString()} Poin${colors.reset}!`);
+        activeAcc.best = boostRes.best;
+        tasks = await api.tasks(activeAcc.token);
+      } else {
+        log.warn(`[${index}/${total}] Hasil boost server (${shortAddr}): ${boostRes.status} (Skor: ${boostRes.score})`);
+      }
+      me = await api.me(activeAcc.token);
+      currentBest = me.best || 0;
+    }
+  } else if (!parallelMode) {
+    log.info(`Skor Game (Best Run): ${colors.brightGreen}✔ ${currentBest.toLocaleString()} Poin${colors.reset} (Sudah tinggi, lewati boost)`);
+  }
+
+  // 6. Daily Check-in (+500 Poin)
   if (tasks.checkin?.done) {
     if (!parallelMode) log.info(`Daily Check-in     : ${colors.green}✔ SUDAH CHECK-IN HARI INI (+500 pts)${colors.reset}`);
   } else {
@@ -140,35 +190,6 @@ async function processAccountEndToEnd(acc, index, total, parallelMode = false) {
     } catch (e) {
       log.warn(`[${index}/${total}] Gagal klaim checkin (${shortAddr}): ${e.message}`);
     }
-  }
-
-  // 5. Cek & Auto Boosting Skor Game ke ~24.000+ Poin (Humanized Level 1 Full Clear)
-  let currentBest = activeAcc.best || 0;
-  let me = null;
-  if (currentBest < TARGET_SCORE) {
-    me = await api.me(activeAcc.token);
-    currentBest = me.best || 0;
-    activeAcc.best = currentBest;
-  }
-
-  if (currentBest < TARGET_SCORE) {
-    log.info(`[${index}/${total}] ${shortAddr} skor (${currentBest.toLocaleString()}) < ${TARGET_SCORE.toLocaleString()}. ${colors.brightYellow}Memulai Booster Level 1 (~1.5 menit)...${colors.reset}`);
-    const boostRes = await executeBoostRun(activeAcc, parallelMode ? null : (p) => {
-      process.stdout.write(
-        `\r${colors.cyan}[BOOST]${colors.reset} Tick: ${p.tick} | Skor: ${colors.bold}${colors.brightGreen}${p.score.toLocaleString()}${colors.reset} | Seg: ${p.seg} | Nyawa: ${p.lives} `
-      );
-    });
-    if (!parallelMode) console.log('');
-
-    if (boostRes.accepted) {
-      if (!parallelMode) log.success(`Skor game berhasil ditingkatkan ke: ${colors.bold}${colors.brightGreen}${boostRes.best.toLocaleString()} Poin${colors.reset}!`);
-      activeAcc.best = boostRes.best;
-    } else {
-      log.warn(`[${index}/${total}] Hasil boost server (${shortAddr}): ${boostRes.status} (Skor: ${boostRes.score})`);
-    }
-    me = await api.me(activeAcc.token);
-  } else if (!parallelMode) {
-    log.info(`Skor Game (Best Run): ${colors.brightGreen}✔ ${currentBest.toLocaleString()} Poin${colors.reset} (Sudah tinggi, lewati boost)`);
   }
 
   // 6. Ambil Peringkat Leaderboard
