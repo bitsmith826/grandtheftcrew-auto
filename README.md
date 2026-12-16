@@ -41,7 +41,7 @@ Built with zero-dependency native Node.js (ESM), featuring automatic referral cl
         ┌───────────────────┴───────────────────┐
         ▼                                       ▼
   [ Master Wallet #1 ]                 [ Referee Wallets #2..N ]
-(Referral Code: jt8ydc)             (Bound under Master Referral)
+(Referral Code: <MASTER_REF>)       (Bound under Master Referral)
         │                                       │
         └───────────────────┬───────────────────┘
                             ▼

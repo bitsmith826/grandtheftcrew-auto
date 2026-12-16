@@ -3,6 +3,48 @@ import * as Run from '../game_engine/sim.js';
 import * as Shoot from '../game_engine/shoot/sim.js';
 import { api } from './api.js';
 
+function humanRunAction(s, state) {
+  let act = 0;
+  if (s.tick >= s.shotReadyAt) {
+    const t = s.obstacles.find((o) => o.need === 'B' && !o.cleared && !o.touched);
+    if (t) {
+      if (state.shootTarget !== t) {
+        state.shootTarget = t;
+        state.shootLead = 210 + Math.random() * 80;
+      }
+      const lead = t.x - (s.dist + 18);
+      if (lead > 10 && lead <= state.shootLead) act |= 2;
+    }
+  }
+  if (s.tick >= s.canJumpAt && !(s.y > 0 || s.vy > 0)) {
+    const t = s.obstacles.find((o) => o.need === 'A' && !o.touched);
+    if (t) {
+      if (state.jumpTarget !== t) {
+        state.jumpTarget = t;
+        const maxLead = Math.max(20, (s.jumpPx - t.w) * 0.5);
+        state.jumpDelay = Math.random() * Math.min(28, maxLead * 0.45);
+      }
+      const rawAct = Run.botAction(s, 260);
+      if (rawAct & 1) {
+        const lead = t.x - (s.dist + 18);
+        const slack = (s.jumpPx - t.w) * 0.5;
+        if (lead <= slack - state.jumpDelay) act |= 1;
+      }
+    }
+    // Also jump for safe air coins when no immediate obstacle is in landing zone
+    if (!(act & 1) && s.coins?.length) {
+      const airCoin = s.coins.find((c) => c.air && !c.taken && c.x - s.dist > 10 && c.x - s.dist < 90);
+      if (airCoin) {
+        const nextObs = s.obstacles.find((o) => !o.touched && o.x > s.dist);
+        if (!nextObs || nextObs.x - s.dist > s.jumpPx + 120) {
+          act |= 1;
+        }
+      }
+    }
+  }
+  return act;
+}
+
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
@@ -88,13 +130,14 @@ function humanShootAction(s, state) {
     }
   }
 
-  // Boss targeting (El Chulo, Trump, etc.) with organic body/head spread
+  // Boss targeting (El Chulo, Gemelos, Trump, etc.) with organic body/head spread
   if (!act) {
     const bb = s.bosses.find((b) => b.state === 'fight' && !(b.kind === 'trump' && b.phase !== 'shout'));
     if (bb) {
       const bx = Shoot.bossBox(bb);
-      const candX = Math.round((bx.x0 + bx.x1) / 2 + (Math.random() - 0.5) * 36);
-      const candY = Math.round(bx.y0 + 30 + Math.random() * 40);
+      const isHead = Math.random() < 0.35;
+      const candX = Math.round((bx.x0 + bx.x1) / 2 + (Math.random() - 0.5) * 44);
+      const candY = Math.round(isHead ? bx.y0 + 25 + Math.random() * 40 : bx.headY + 15 + Math.random() * 45);
       if (!wouldHitGhost(s, candX, candY)) {
         act = { type: 1, x: candX, y: candY };
       }
@@ -175,10 +218,11 @@ export async function executeQuickRun(account, onProgress) {
 }
 
 // 2. Humanized Boost Run:
-//    - Default (fullCampaign=false): Level 0 Full Clear (~90s) -> ~24.000+ points
-//    - Full (--full): All 5 Levels Clear (~7.3m) -> ~120.000 - 150.000+ points
+//    - targetLevels=1 (default, ~90s) -> ~20.000+ points
+//    - targetLevels=3 (~5m) -> ~70.000+ points
+//    - targetLevels=5 / fullCampaign=true (~9m) -> ~115.000 - 140.000+ points
 export async function executeBoostRun(account, onProgress, options = {}) {
-  const { fullCampaign = false } = options;
+  const { fullCampaign = false, targetLevels = fullCampaign ? 5 : 1 } = options;
   const who = account.who || 'dog';
   const start = await api.startRun(account.token, who, account.device);
   if (!start.runId) {
@@ -189,9 +233,10 @@ export async function executeBoostRun(account, onProgress, options = {}) {
   const camp = createCampaign(cfg);
   const startTime = Date.now();
   let beatSent = 0;
+  let runState = {};
   let shootState = { lastSim: null, lastShotTick: -100, nextShotGap: 15 };
 
-  const shouldContinueBoost = () => (fullCampaign ? camp.alive : camp.alive && camp.level === 0);
+  const shouldContinueBoost = () => camp.alive && camp.level < targetLevels;
 
   while (shouldContinueBoost()) {
     for (let t = 0; t < 60; t++) {
@@ -199,7 +244,7 @@ export async function executeBoostRun(account, onProgress, options = {}) {
       let input = null;
 
       if (camp.seg === 'run') {
-        const act = Run.botAction(camp.sim, 260 + Math.floor((Math.random() - 0.5) * 30));
+        const act = humanRunAction(camp.sim, runState);
         if (act) input = { k: 0, act };
       } else if (camp.seg === 'shoot') {
         if (shootState.lastSim !== camp.sim) {

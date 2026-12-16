@@ -64,8 +64,10 @@ function getNumericArg(prefix, fallback) {
 }
 
 const FULL_CAMPAIGN = process.argv.includes('--full');
+const TARGET_LEVELS = Math.min(getNumericArg('--levels=', FULL_CAMPAIGN ? 5 : 1), 5);
 const CONCURRENCY = Math.min(getNumericArg('--concurrency=', 4), 6);
-const TARGET_SCORE = getNumericArg('--target=', FULL_CAMPAIGN ? 100000 : 18000);
+const DEFAULT_TARGET_BY_LEVEL = { 1: 18000, 2: 35000, 3: 60000, 4: 85000, 5: 100000 };
+const TARGET_SCORE = getNumericArg('--target=', DEFAULT_TARGET_BY_LEVEL[TARGET_LEVELS] || 18000);
 
 // Mutex so heavy 1-beat/sec boosts run 1-at-a-time (prevents 60 req/min IP rate limit)
 // while lightweight daily check-ins still run 4x in parallel.
@@ -139,7 +141,7 @@ async function processAccountEndToEnd(acc, index, total, parallelMode = false) {
     if (attemptsLeft <= 0) {
       log.warn(`[${index}/${total}] ${shortAddr} kuota main harian habis (0/${me.attemptsMax || 10}), lewati boost.`);
     } else {
-      const modeLabel = FULL_CAMPAIGN ? 'Full 5 Level (~7.3 menit)' : 'Level 0 (~1.5 menit)';
+      const modeLabel = TARGET_LEVELS >= 5 ? 'Full 5 Level (~9 menit)' : `${TARGET_LEVELS} Level`;
       const boostRes = await withBoostLock(() => {
         log.info(`[${index}/${total}] ${shortAddr} skor server (${currentBest.toLocaleString()}) < ${TARGET_SCORE.toLocaleString()}. ${colors.brightYellow}Memulai Booster ${modeLabel}...${colors.reset}`);
         return executeBoostRun(
@@ -149,7 +151,7 @@ async function processAccountEndToEnd(acc, index, total, parallelMode = false) {
               `\r${colors.cyan}[BOOST]${colors.reset} Lv:${p.level + 1} | Tick: ${p.tick} | Skor: ${colors.bold}${colors.brightGreen}${p.score.toLocaleString()}${colors.reset} | Seg: ${p.seg} | Nyawa: ${p.lives} `
             );
           },
-          { fullCampaign: FULL_CAMPAIGN }
+          { fullCampaign: FULL_CAMPAIGN, targetLevels: TARGET_LEVELS }
         );
       });
       if (!parallelMode) console.log('');
